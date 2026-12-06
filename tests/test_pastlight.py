@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import subprocess
 import sys
@@ -10,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from pastlight.__main__ import main  # noqa: E402
 from pastlight.rules import find_secrets, redact  # noqa: E402
-from pastlight.scanner import GitError, scan_repo  # noqa: E402
+from pastlight.scanner import HISTORY_ONLY, IN_HEAD, GitError, scan_repo  # noqa: E402
 
 # Fake secrets assembled at runtime so no complete token lives in the repo.
 AWS = "AK" + "IA" + "ABCDEFGHIJ" + "KLMNOP"
@@ -136,6 +137,77 @@ class ScanTests(unittest.TestCase):
         self.repo.commit({"a.txt": "nothing\n"})
         with redirect_stdout(io.StringIO()):
             self.assertEqual(main([self.repo.path]), 0)
+
+    def test_status_in_head(self):
+        self.repo.commit({"a.txt": AWS + "\n"})
+        self.repo.commit({"b.txt": "unrelated\n"})
+        [f] = scan_repo(self.repo.path)
+        self.assertEqual(f.status, IN_HEAD)
+        self.assertEqual(f.head_files, ("a.txt",))
+
+    def test_status_history_only(self):
+        self.repo.commit({"a.txt": AWS + "\n"})
+        self.repo.commit({"a.txt": "rotated\n"})
+        [f] = scan_repo(self.repo.path)
+        self.assertEqual(f.status, HISTORY_ONLY)
+        self.assertEqual(f.head_files, ())
+
+    def test_moved_secret_still_in_head(self):
+        self.repo.commit({"old.cfg": SLACK + "\n"})
+        self.repo.commit({"old.cfg": None, "new/place.cfg": "x " + SLACK + "\n"})
+        [f] = scan_repo(self.repo.path)
+        self.assertEqual(f.file, "old.cfg")
+        self.assertEqual(f.status, IN_HEAD)
+        self.assertEqual(f.head_files, ("new/place.cfg",))
+
+    def test_dedupe_across_commits_and_files(self):
+        self.repo.commit({"a.txt": AWS + "\n"})
+        c1 = self.repo.head()
+        self.repo.commit({"b.txt": AWS + "\n", "c.txt": AWS + "\n"})
+        c2 = self.repo.head()
+        self.repo.commit({"a.txt": None, "b.txt": None, "c.txt": None})
+        findings = scan_repo(self.repo.path)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].commits, (c1, c2))
+        self.assertEqual(findings[0].status, HISTORY_ONLY)
+
+    def test_text_output_shows_status(self):
+        self.repo.commit({"a.txt": AWS + "\n", "b.txt": GH + "\n"})
+        self.repo.commit({"b.txt": None})
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            main([self.repo.path])
+        out = buf.getvalue()
+        self.assertIn("[in-head]", out)
+        self.assertIn("[history-only]", out)
+        self.assertIn("2 secret(s) found, 1 still in HEAD, 1 only in history", out)
+
+    def test_json_output_is_redacted(self):
+        self.repo.commit({"a.txt": GH + "\n"}, author="Bob")
+        first = self.repo.head()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = main(["--json", self.repo.path])
+        out = buf.getvalue()
+        self.assertEqual(code, 1)
+        self.assertNotIn(GH, out)
+        data = json.loads(out)
+        self.assertEqual(len(data), 1)
+        d = data[0]
+        self.assertEqual(d["rule_id"], "github-token")
+        self.assertEqual(d["redacted"], redact(GH))
+        self.assertEqual(d["status"], "in-head")
+        self.assertEqual(d["first_seen"]["commit"], first)
+        self.assertEqual(d["first_seen"]["author"], "Bob")
+        self.assertEqual(d["head_files"], ["a.txt"])
+        self.assertNotIn("secret", d)
+
+    def test_json_clean_repo(self):
+        self.repo.commit({"a.txt": "nothing\n"})
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main(["--json", self.repo.path]), 0)
+        self.assertEqual(json.loads(buf.getvalue()), [])
 
 
 if __name__ == "__main__":

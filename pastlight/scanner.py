@@ -5,7 +5,12 @@ from collections import namedtuple
 
 from .rules import find_secrets
 
-Finding = namedtuple("Finding", "rule_id description secret commit author date file line")
+Finding = namedtuple("Finding", "rule_id description secret commit author date file line"
+                     " status head_files commits")
+Finding.__new__.__defaults__ = ("unknown", (), ())
+
+IN_HEAD = "in-head"
+HISTORY_ONLY = "history-only"
 
 _MARK = "\x1epastlight-commit\x1f"
 _FORMAT = _MARK + "%H\x1f%an\x1f%aI"
@@ -56,15 +61,48 @@ def parse_log(text):
             line_no += 1
 
 
+def _run(repo, args, ok=(0,)):
+    proc = subprocess.run(["git", "-C", repo, "-c", "core.quotepath=off"] + args,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode not in ok:
+        msg = proc.stderr.decode("utf-8", "replace").strip()
+        raise GitError(msg or "git %s failed" % args[0])
+    return proc.returncode, proc.stdout
+
+
+def head_files(repo, secret):
+    """Return sorted paths in the HEAD tree whose text contains `secret`."""
+    code, out = _run(repo, ["grep", "-I", "-F", "-l", "-z", "-e", secret, "HEAD", "--"],
+                     ok=(0, 1))
+    if code == 1:
+        return []
+    paths = []
+    for item in out.decode("utf-8", "replace").split("\0"):
+        if item:
+            paths.append(item[len("HEAD:"):] if item.startswith("HEAD:") else item)
+    return sorted(set(paths))
+
+
 def scan_repo(repo="."):
     """Return one Finding per distinct secret value, at its first-seen commit.
 
-    Rules are tried in table order, so a specific rule beats the generic one."""
+    The same value added again in later commits or other files is folded into
+    the first finding (`commits` lists every commit that added it). Each finding
+    is classified as IN_HEAD or HISTORY_ONLY. Rules are tried in table order,
+    so a specific rule beats the generic one."""
     seen = {}
+    commits = {}
     for commit, author, date, path, line_no, text in parse_log(_git_log(repo)):
         for rule, secret in find_secrets(text):
-            key = secret
-            if key not in seen:
-                seen[key] = Finding(rule.rule_id, rule.description, secret,
-                                    commit, author, date, path, line_no)
-    return list(seen.values())
+            if secret not in seen:
+                seen[secret] = Finding(rule.rule_id, rule.description, secret,
+                                       commit, author, date, path, line_no)
+                commits[secret] = []
+            if commit not in commits[secret]:
+                commits[secret].append(commit)
+    out = []
+    for secret, f in seen.items():
+        files = tuple(head_files(repo, secret))
+        out.append(f._replace(status=IN_HEAD if files else HISTORY_ONLY,
+                              head_files=files, commits=tuple(commits[secret])))
+    return out
